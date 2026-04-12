@@ -17,4 +17,4 @@ dependencies = [
 ida-pro-agent = "ida_pro_agent.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["ida_pro_agent*"]
+include = ["ida-pro-agent*"]
