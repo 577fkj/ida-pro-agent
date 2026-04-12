@@ -65,16 +65,16 @@ ida-pro-mcp --install
 `stdio` 是默认传输方式。把服务注册到 MCP 客户端时，一般优先使用这一种。
 
 ```powershell
-ida-pro-agent `
-  --workspace-root C:\work\ida-projects `
+ida-pro-agent 
+  --workspace-root C:\work\ida-projects 
   --ida-install-dir "C:\Program Files\IDA Pro 9.3"
 ```
 
 等价的模块启动方式：
 
 ```powershell
-python -m ida_pro_agent `
-  --workspace-root C:\work\ida-projects `
+python -m ida_pro_agent 
+  --workspace-root C:\work\ida-projects 
   --ida-install-dir "C:\Program Files\IDA Pro 9.3"
 ```
 
@@ -99,11 +99,11 @@ python -m ida_pro_agent `
 ### Streamable HTTP 传输
 
 ```powershell
-ida-pro-agent `
-  --transport streamable-http `
-  --host 127.0.0.1 `
-  --port 8765 `
-  --workspace-root C:\work\ida-projects `
+ida-pro-agent 
+  --transport streamable-http 
+  --host 127.0.0.1 
+  --port 8765 
+  --workspace-root C:\work\ida-projects 
   --ida-install-dir "C:\Program Files\IDA Pro 9.3"
 ```
 

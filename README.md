@@ -71,16 +71,16 @@ From the repository root, you can also use the included wrapper:
 `stdio` is the default transport and is usually the right choice when registering the server inside an MCP client.
 
 ```powershell
-ida-pro-agent `
-  --workspace-root C:\work\ida-projects `
+ida-pro-agent 
+  --workspace-root C:\work\ida-projects 
   --ida-install-dir "C:\Program Files\IDA Pro 9.3"
 ```
 
 Equivalent module form:
 
 ```powershell
-python -m ida_pro_agent `
-  --workspace-root C:\work\ida-projects `
+python -m ida_pro_agent 
+  --workspace-root C:\work\ida-projects 
   --ida-install-dir "C:\Program Files\IDA Pro 9.3"
 ```
 
@@ -105,11 +105,11 @@ Example MCP client entry:
 ### Streamable HTTP transport
 
 ```powershell
-ida-pro-agent `
-  --transport streamable-http `
-  --host 127.0.0.1 `
-  --port 8765 `
-  --workspace-root C:\work\ida-projects `
+ida-pro-agent 
+  --transport streamable-http 
+  --host 127.0.0.1 
+  --port 8765 
+  --workspace-root C:\work\ida-projects 
   --ida-install-dir "C:\Program Files\IDA Pro 9.3"
 ```
 
