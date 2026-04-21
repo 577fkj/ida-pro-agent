@@ -371,7 +371,7 @@ def create_server(
 ) -> FastMCP:
     gateway = IdaGateway(config)
     server = FastMCP(
-        name="ida-pro-agent",
+        name="ida_pro_agent",
         instructions=(
             "Manage IDA launches, create IDB files, select an active IDA session, "
             "and proxy ida_mcp tools/resources through cached Streamable HTTP clients."

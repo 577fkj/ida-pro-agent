@@ -3,7 +3,7 @@ requires = ["setuptools>=69"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "ida-pro-agent"
+name = "ida_pro_agent"
 version = "0.1.0"
 description = "Standalone MCP gateway for managing IDA sessions and proxying ida_mcp."
 requires-python = ">=3.11"
@@ -14,7 +14,7 @@ dependencies = [
 ]
 
 [project.scripts]
-ida-pro-agent = "ida_pro_agent.cli:main"
+ida_pro_agent = "ida_pro_agent.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["ida-pro-agent*"]
+include = ["ida_pro_agent*"]

@@ -1,20 +1,20 @@
 ---
-name: ida-pro-agent
-description: Use this skill when the task involves IDA Pro session management through the local `ida-pro-agent` MCP gateway: creating `.i64`/`.idb` databases from binaries, launching IDA with `autorun.py`, attaching to an existing `ida_mcp` Streamable HTTP URL, selecting a target IDA session, or proxying downstream `ida_mcp` tools and resources through one cached MCP connection.
+name: ida_pro_agent
+description: Use this skill when the task involves IDA Pro session management through the local `ida_pro_agent` MCP gateway: creating `.i64`/`.idb` databases from binaries, launching IDA with `autorun.py`, attaching to an existing `ida_mcp` Streamable HTTP URL, selecting a target IDA session, or proxying downstream `ida_mcp` tools and resources through one cached MCP connection.
 ---
 
 # Ida Pro Agent
 
 ## Overview
 
-This skill is for the local `ida-pro-agent` gateway in the current workspace. Use it when you need to manage IDA itself and when all later reverse-engineering actions should go through the gateway instead of talking to IDA directly.
+This skill is for the local `ida_pro_agent` gateway in the current workspace. Use it when you need to manage IDA itself and when all later reverse-engineering actions should go through the gateway instead of talking to IDA directly.
 
 ## Start The Gateway
 
 Start the MCP from the workspace root with one of these commands:
 
 ```powershell
-.\ida-pro-agent.cmd
+.\ida_pro_agent.cmd
 ```
 
 ```powershell

@@ -55,7 +55,7 @@ ida-pro-mcp --install
 在仓库根目录下，也可以直接使用附带的启动脚本：
 
 ```powershell
-.\ida-pro-agent.cmd --help
+.\ida_pro_agent.cmd --help
 ```
 
 ## 启动网关
@@ -65,7 +65,7 @@ ida-pro-mcp --install
 `stdio` 是默认传输方式。把服务注册到 MCP 客户端时，一般优先使用这一种。
 
 ```powershell
-ida-pro-agent 
+ida_pro_agent 
   --workspace-root C:\work\ida-projects 
   --ida-install-dir "C:\Program Files\IDA Pro 9.3"
 ```
@@ -83,8 +83,8 @@ python -m ida_pro_agent
 ```json
 {
   "mcpServers": {
-    "ida-pro-agent": {
-      "command": "ida-pro-agent",
+    "ida_pro_agent": {
+      "command": "ida_pro_agent",
       "args": [
         "--workspace-root",
         "C:\\work\\ida-projects",
@@ -99,7 +99,7 @@ python -m ida_pro_agent
 ### Streamable HTTP 传输
 
 ```powershell
-ida-pro-agent 
+ida_pro_agent 
   --transport streamable-http 
   --host 127.0.0.1 
   --port 8765 
@@ -148,7 +148,7 @@ ida-pro-agent
 
 ## 常见流程
 
-1. 启动 `ida-pro-agent`
+1. 启动 `ida_pro_agent`
 2. 如果只有原始二进制，先调用 `ida_create_idb`
 3. 使用 `.i64` 或 `.idb` 路径调用 `ida_open_idb`
 4. 网关会启动 IDA、执行 `autorun.py`，并等待 `ida_mcp` 在可用端口上启动

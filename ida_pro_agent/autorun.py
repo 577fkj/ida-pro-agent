@@ -1,4 +1,4 @@
-"""IDA bootstrap script used by ida-pro-agent.
+"""IDA bootstrap script used by ida_pro_agent.
 
 Launch with:
     ida.exe -S"path\\to\\autorun.py" path\\to\\database.i64
@@ -53,7 +53,7 @@ def getenv_int(name: str, default: int) -> int:
     try:
         return int(raw, 10)
     except ValueError:
-        print(f"[ida-pro-agent] Invalid integer for {name!s}: {raw!r}")
+        print(f"[ida_pro_agent] Invalid integer for {name!s}: {raw!r}")
         return default
 
 
@@ -125,7 +125,7 @@ def write_manifest(host: str, port: int, manifest_path: Path) -> None:
         json.dumps(payload, indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
-    print(f"[ida-pro-agent] Session manifest: {manifest_path}")
+    print(f"[ida_pro_agent] Session manifest: {manifest_path}")
 
 
 def load_ida_mcp():
@@ -148,7 +148,7 @@ def start_mcp_server() -> None:
     try:
         init_caches()
     except Exception as exc:
-        print(f"[ida-pro-agent] Cache warmup failed: {exc}")
+        print(f"[ida_pro_agent] Cache warmup failed: {exc}")
 
     last_error: OSError | None = None
     final_port: int | None = None
@@ -166,11 +166,11 @@ def start_mcp_server() -> None:
     if final_port is None:
         if last_error is not None:
             print(
-                "[ida-pro-agent] Failed to start MCP server:",
+                "[ida_pro_agent] Failed to start MCP server:",
                 f"{last_error}",
             )
         else:
-            print("[ida-pro-agent] Failed to start MCP server")
+            print("[ida_pro_agent] Failed to start MCP server")
         return
 
     _MANIFEST_PATH = manifest_path

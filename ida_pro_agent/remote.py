@@ -91,7 +91,7 @@ class RemoteMcpClient:
             "params": {
                 "protocolVersion": "2025-06-18",
                 "capabilities": {},
-                "clientInfo": {"name": "ida-pro-agent-proxy", "version": "0.1.0"},
+                "clientInfo": {"name": "ida_pro_agent-proxy", "version": "0.1.0"},
             },
         }
         response = self._client.post(self.url, headers=self._headers(), json=payload)

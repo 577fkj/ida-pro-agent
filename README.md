@@ -61,7 +61,7 @@ According to the upstream documentation, IDA and the MCP client should be fully 
 From the repository root, you can also use the included wrapper:
 
 ```powershell
-.\ida-pro-agent.cmd --help
+.\ida_pro_agent.cmd --help
 ```
 
 ## Running The Gateway
@@ -71,7 +71,7 @@ From the repository root, you can also use the included wrapper:
 `stdio` is the default transport and is usually the right choice when registering the server inside an MCP client.
 
 ```powershell
-ida-pro-agent 
+ida_pro_agent 
   --workspace-root C:\work\ida-projects 
   --ida-install-dir "C:\Program Files\IDA Pro 9.3"
 ```
@@ -89,8 +89,8 @@ Example MCP client entry:
 ```json
 {
   "mcpServers": {
-    "ida-pro-agent": {
-      "command": "ida-pro-agent",
+    "ida_pro_agent": {
+      "command": "ida_pro_agent",
       "args": [
         "--workspace-root",
         "C:\\work\\ida-projects",
@@ -105,7 +105,7 @@ Example MCP client entry:
 ### Streamable HTTP transport
 
 ```powershell
-ida-pro-agent 
+ida_pro_agent 
   --transport streamable-http 
   --host 127.0.0.1 
   --port 8765 
@@ -154,7 +154,7 @@ The gateway currently exposes these MCP tools:
 
 ## Typical Workflow
 
-1. Start `ida-pro-agent`.
+1. Start `ida_pro_agent`.
 2. If you only have a raw binary, call `ida_create_idb`.
 3. Call `ida_open_idb` with the `.i64` or `.idb` path.
 4. The gateway launches IDA, injects `autorun.py`, and waits for `ida_mcp` to bind to an available port.
