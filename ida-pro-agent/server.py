@@ -28,6 +28,24 @@ class IdaGateway:
         self.remote_clients: dict[str, RemoteMcpClient] = {}
         self.active_sessions_by_client: dict[int, str] = {}
 
+    def _record_is_live(self, record: IdaSessionRecord) -> bool:
+        if not record.alive:
+            return False
+        if record.pid is not None and not is_pid_running(record.pid):
+            record.alive = False
+            return False
+        return True
+
+    def _prune_active_sessions(self) -> None:
+        live_ids = {
+            session_id
+            for session_id, record in self.sessions.items()
+            if self._record_is_live(record)
+        }
+        for client_key, session_id in list(self.active_sessions_by_client.items()):
+            if session_id not in live_ids:
+                self.active_sessions_by_client.pop(client_key, None)
+
     def client_key(self, ctx: Context) -> int:
         return id(ctx.request_context.session)
 
@@ -151,13 +169,34 @@ class IdaGateway:
             ):
                 discovered[record.session_id] = record
         for record in self.sessions.values():
-            if record.alive:
+            if self._record_is_live(record):
                 discovered.setdefault(record.session_id, record)
         self.sessions = discovered
+        self._prune_active_sessions()
         return sorted(
             discovered.values(),
             key=lambda item: ((item.module or "").lower(), item.port or 0, item.pid or 0),
         )
+
+    async def resolve_session_with_refresh(
+        self,
+        ref: str | None,
+        *,
+        client_key: int | None,
+        host: str | None = None,
+        port_start: int | None = None,
+        port_end: int | None = None,
+    ) -> IdaSessionRecord:
+        try:
+            return self.resolve_session(ref, client_key=client_key)
+        except ValueError:
+            await self.list_sessions(
+                scan_ports=True,
+                host=host,
+                port_start=port_start,
+                port_end=port_end,
+            )
+            return self.resolve_session(ref, client_key=client_key)
 
     async def connect_streamable_http(
         self,
@@ -186,8 +225,11 @@ class IdaGateway:
         active_id = self.active_sessions_by_client.get(client_key) if client_key is not None else None
         if ref is None:
             if active_id and active_id in self.sessions:
-                return self.sessions[active_id]
-            live_records = [record for record in self.sessions.values() if record.alive]
+                active_record = self.sessions[active_id]
+                if self._record_is_live(active_record):
+                    return active_record
+                self.active_sessions_by_client.pop(client_key, None)
+            live_records = [record for record in self.sessions.values() if self._record_is_live(record)]
             if len(live_records) == 1:
                 return live_records[0]
             if not live_records:
@@ -200,7 +242,7 @@ class IdaGateway:
             raise ValueError("Session reference cannot be empty.")
 
         for record in self.sessions.values():
-            if not record.alive:
+            if not self._record_is_live(record):
                 continue
             candidates = {
                 record.session_id,
@@ -337,11 +379,12 @@ def create_server(
         host=transport_host,
         port=transport_port,
         streamable_http_path="/mcp",
+        log_level="ERROR"
     )
 
-    @server.tool(name="ida_list_sessions", description="List known IDA sessions. Optionally scan a port range.")
+    @server.tool(name="ida_list_sessions", description="List known IDA sessions. Scans the configured port range by default.")
     async def ida_list_sessions(
-        scan_ports: bool = False,
+        scan_ports: bool = True,
         host: str | None = None,
         port_start: int | None = None,
         port_end: int | None = None,
@@ -404,7 +447,9 @@ def create_server(
 
     @server.tool(name="ida_use_session", description="Select the active IDA session for the current MCP client.")
     async def ida_use_session(session: str, ctx: Context) -> dict[str, Any]:
-        record = gateway.select_session(gateway.client_key(ctx), session)
+        client_key = gateway.client_key(ctx)
+        record = await gateway.resolve_session_with_refresh(session, client_key=client_key)
+        gateway.active_sessions_by_client[client_key] = record.session_id
         return {
             "active_session_id": record.session_id,
             "session": record.to_dict(selected=True),
@@ -416,8 +461,13 @@ def create_server(
         active_id = gateway.active_session_id(client_key)
         if active_id is None:
             return {"active_session_id": None, "session": None}
-        record = gateway.resolve_session(active_id, client_key=client_key)
-        return {"active_session_id": active_id, "session": record.to_dict(selected=True)}
+        await gateway.list_sessions(scan_ports=True)
+        try:
+            record = gateway.resolve_session(active_id, client_key=client_key)
+        except ValueError:
+            gateway.clear_session(client_key)
+            return {"active_session_id": None, "session": None}
+        return {"active_session_id": record.session_id, "session": record.to_dict(selected=True)}
 
     @server.tool(name="ida_clear_active_session", description="Clear the active IDA session for the current MCP client.")
     async def ida_clear_active_session(ctx: Context) -> dict[str, Any]:
@@ -486,7 +536,7 @@ def create_server(
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         client_key = gateway.client_key(ctx) if ctx is not None else None
-        record = gateway.resolve_session(session, client_key=client_key)
+        record = await gateway.resolve_session_with_refresh(session, client_key=client_key)
         save_result = None
         if save:
             save_result = await gateway.proxy_call_tool(record, name="idb_save", arguments={})
@@ -545,13 +595,13 @@ def create_server(
     @server.tool(name="ida_list_remote_tools", description="List tools exposed by the selected ida_mcp session.")
     async def ida_list_remote_tools(session: str | None = None, ctx: Context | None = None) -> dict[str, Any]:
         client_key = gateway.client_key(ctx) if ctx is not None else None
-        record = gateway.resolve_session(session, client_key=client_key)
+        record = await gateway.resolve_session_with_refresh(session, client_key=client_key)
         return await gateway.proxy_list_tools(record)
 
     @server.tool(name="ida_list_remote_resources", description="List resources exposed by the selected ida_mcp session.")
     async def ida_list_remote_resources(session: str | None = None, ctx: Context | None = None) -> dict[str, Any]:
         client_key = gateway.client_key(ctx) if ctx is not None else None
-        record = gateway.resolve_session(session, client_key=client_key)
+        record = await gateway.resolve_session_with_refresh(session, client_key=client_key)
         return await gateway.proxy_list_resources(record)
 
     @server.tool(name="ida_list_remote_resource_templates", description="List resource templates exposed by the selected ida_mcp session.")
@@ -560,7 +610,7 @@ def create_server(
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         client_key = gateway.client_key(ctx) if ctx is not None else None
-        record = gateway.resolve_session(session, client_key=client_key)
+        record = await gateway.resolve_session_with_refresh(session, client_key=client_key)
         return await gateway.proxy_list_resource_templates(record)
 
     @server.tool(name="ida_read_remote_resource", description="Read a resource from the selected ida_mcp session.")
@@ -570,7 +620,7 @@ def create_server(
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         client_key = gateway.client_key(ctx) if ctx is not None else None
-        record = gateway.resolve_session(session, client_key=client_key)
+        record = await gateway.resolve_session_with_refresh(session, client_key=client_key)
         return await gateway.proxy_read_resource(record, uri)
 
     @server.tool(name="ida_call_remote_tool", description="Call any tool on the selected ida_mcp session.")
@@ -581,7 +631,7 @@ def create_server(
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         client_key = gateway.client_key(ctx) if ctx is not None else None
-        record = gateway.resolve_session(session, client_key=client_key)
+        record = await gateway.resolve_session_with_refresh(session, client_key=client_key)
         return await gateway.proxy_call_tool(record, name=name, arguments=arguments)
 
     server._ida_gateway = gateway  # type: ignore[attr-defined]
