@@ -1,0 +1,18 @@
+services:
+  ida-pro-agent:
+    platform: linux/amd64
+    init: true
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8765:8765"
+    environment:
+      IDA_PRO_AGENT_TOKEN: "${IDA_PRO_AGENT_TOKEN:-}"
+    volumes:
+      - ida-data:/data
+      - ./docker/ida-pro-agent.toml:/app/ida-pro-agent.toml:ro
+    restart: unless-stopped
+
+volumes:
+  ida-data:

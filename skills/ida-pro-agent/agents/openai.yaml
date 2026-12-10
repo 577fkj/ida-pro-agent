@@ -1,4 +1,4 @@
 interface:
   display_name: "IDA Pro Agent"
   short_description: "Manage IDA sessions through one MCP gateway"
-  default_prompt: "Use $ida_pro_agent to create IDBs, launch or attach to IDA, select a session, and proxy ida_mcp operations through the local gateway."
+  default_prompt: "Use $ida-pro-agent to discover the work mode, create databases in the background, manage IDA sessions and files, and proxy ida_mcp operations."

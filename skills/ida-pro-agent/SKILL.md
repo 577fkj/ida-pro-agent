@@ -1,63 +1,35 @@
 ---
-name: ida_pro_agent
-description: Use this skill when the task involves IDA Pro session management through the local `ida_pro_agent` MCP gateway: creating `.i64`/`.idb` databases from binaries, launching IDA with `autorun.py`, attaching to an existing `ida_mcp` Streamable HTTP URL, selecting a target IDA session, or proxying downstream `ida_mcp` tools and resources through one cached MCP connection.
+name: ida-pro-agent
+description: Manage local or remote IDA Pro sessions through the ida_pro_agent MCP gateway, including file transfers, background database creation, session selection, and downstream ida_mcp calls.
 ---
 
-# Ida Pro Agent
+# IDA Pro Agent
 
-## Overview
+## Determine the mode
 
-This skill is for the local `ida_pro_agent` gateway in the current workspace. Use it when you need to manage IDA itself and when all later reverse-engineering actions should go through the gateway instead of talking to IDA directly.
+Call `ida_get_config` before file or IDA operations. Use its `mode`, `path_format`, `headless`, and `create_output_path_required` fields to choose arguments.
 
-## Start The Gateway
+- Local mode: use absolute paths on the IDA host; creation requires `input_path` and `output_path`.
+- Server mode: use paths relative to the configured database directory. Browse with `ida_list_files`; upload client-local files with `ida_upload_file`. Creation only requires `input_path` and defaults to `<input_stem>.i64` in the storage root.
 
-Start the MCP from the workspace root with one of these commands:
+Transfers use Base64 chunks up to `max_transfer_chunk_bytes`. Continue uploads and downloads using `next_offset`; stop downloads at `eof=true`. File management tools are `ida_create_directory`, `ida_move_file`, and `ida_delete_file` (files or empty directories).
 
-```powershell
-.\ida_pro_agent.cmd
-```
+## Create and use a database
 
-```powershell
-python -m ida_pro_agent
-```
+1. Call `ida_create_idb` and retain the returned `job_id`.
+2. Poll `ida_get_create_status` with that ID until `completed` or `failed`. Use `log_tail`, `error`, and `result` for progress and diagnostics. Creation runs in the background without a default analysis time limit. Keep the gateway running until completion; job records belong to its process.
+3. Open the completed `idb_path` with `ida_open_idb`. The configured mode determines GUI or headless startup.
+4. For an existing IDA endpoint, use `ida_connect_streamable_http`. Discover sessions with `ida_list_sessions` or `ida_scan_sessions`.
+5. Select a target with `ida_use_session` when multiple sessions exist, or pass `session` explicitly.
+6. List downstream tools with `ida_list_remote_tools`, then invoke them through `ida_call_remote_tool`. Use the gateway's resource tools for downstream resources and templates.
+7. Save and close with `ida_close_session(save=true)` before downloading a database.
 
-If the client expects Streamable HTTP instead of stdio, start it with:
+Session references accept session ID, PID, port, URL, database path, filename, or a unique module name. The gateway caches downstream connections.
 
-```powershell
-python -m ida_pro_agent --transport streamable-http --host 127.0.0.1 --port 8765
-```
+## Start the gateway
 
-## Core Workflow
+Local MCP client command: `python -m ida_pro_agent --ida-install-dir '<IDA installation>'` (stdio).
 
-1. If you need a database, call `ida_create_idb`.
-2. If IDA must be launched by the gateway, call `ida_open_idb`.
-3. If IDA is already running and you know its Streamable HTTP URL, call `ida_connect_streamable_http`.
-4. Call `ida_list_sessions` or `ida_scan_sessions` to inspect available sessions.
-5. Call `ida_use_session` once you know which session should be active.
-6. Use `ida_call_remote_tool`, `ida_list_remote_tools`, `ida_list_remote_resources`, `ida_list_remote_resource_templates`, and `ida_read_remote_resource` for all downstream IDA work.
-7. When finished, call `ida_close_session`.
+Server command: `python -m ida_pro_agent --server --config .\ida-pro-agent.toml` (Streamable HTTP, `/mcp`). Configure `server.idb_dir`; `server.headless` defaults to true and requires IDA 9.4+. Set it to false for GUI sessions. Authentication is enabled when `server.token` or `IDA_PRO_AGENT_TOKEN` is set; send the matching Bearer header.
 
-## Session Rules
-
-- Prefer `ida_use_session` before proxying remote operations.
-- If only one live session exists, proxy tools may omit `session`.
-- If multiple live sessions exist, always select one first or pass `session` explicitly.
-- Session references can use `session_id`, `pid`, `port`, `streamable_http_url`, `idb_path`, the IDB basename, or the module name when that match is unique.
-
-## Proxy Rules
-
-- Use `ida_list_remote_tools` before calling an unfamiliar downstream tool.
-- Use `ida_call_remote_tool` for all original `ida_mcp` tools.
-- Use `ida_read_remote_resource` for downstream resources such as `ida://idb/metadata`.
-- The gateway keeps cached downstream connections, so prefer reusing the same selected session instead of reconnecting every time.
-
-## Launch Behavior
-
-- `ida_open_idb` launches `ida.exe` with the packaged `ida_pro_agent/autorun.py` unless explicitly overridden.
-- `autorun.py` starts the embedded `ida_mcp` HTTP server inside IDA and writes `<idb>.mcp.json` beside the database.
-- Session discovery first uses that sidecar manifest and then falls back to scanning the configured port range.
-
-## Close Behavior
-
-- `ida_close_session` can save the active database first by calling downstream `idb_save`.
-- The close step then terminates the owning IDA process from the gateway side.
+`autorun.py` starts the embedded `ida_mcp` server and writes `<database>.mcp.json` beside the database. Startup checks that manifest and the configured port range.

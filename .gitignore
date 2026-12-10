@@ -1,5 +1,8 @@
 __pycache__/
 *.pyc
 .tmp-tests/
-test*
+test/
+.pytest_cache/
+idb/
+ida-linux/
 *.egg-info

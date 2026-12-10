@@ -2,205 +2,166 @@
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
-`IDA-PRO-AGENT` 是一个面向 Windows 的独立 MCP 网关，用来管理 IDA Pro 会话，并且把下游 `ida_mcp` 服务提供的工具与资源转发给 MCP 客户端。
+支持 Windows 和 Linux 的 MCP 网关，用于管理 IDA Pro 会话，并转发下游 `ida_mcp` 工具与资源。
 
-这个项目依赖上游 [`ida-pro-mcp`](https://github.com/mrexodia/ida-pro-mcp)，仓库本身不包含该插件和对应安装步骤执行后的产物。
+## 依赖与安装
 
-## 功能
-
-- 通过 `stdio` 或 Streamable HTTP 暴露 MCP 服务
-- 使用无界面 IDA 从原始二进制创建 `.i64` 或 `.idb`
-- 使用打包的 `autorun.py` 启动 `ida.exe`，并等待下游 `ida_mcp` 服务上线
-- 在数据库文件旁边写入会话清单，供后续发现和重连使用
-- 扫描指定主机和端口范围，查找可访问的 IDA MCP 会话
-- 为每个 MCP 客户端维护一个当前选中的活动会话
-- 通过缓存的 HTTP 客户端转发下游工具、资源和资源模板调用
-
-## 依赖
-
-- Windows
-- Python 3.11 或更高版本
-- 包含 `ida.exe` 和 `idat.exe` 的 IDA Pro 安装目录
-- 已安装上游 [`ida-pro-mcp`](https://github.com/mrexodia/ida-pro-mcp)
-- IDA 可以导入 `ida_mcp`
-
-`autorun.py` 会先把 `%APPDATA%\Hex-Rays\IDA Pro\plugins` 添加到 `sys.path`，然后导入 `ida_mcp`。正常情况下，这个插件由 `ida-pro-mcp --install` 安装到可导入位置。
-
-IDA 安装目录按以下顺序确定：
-
-1. `--ida-install-dir`
-2. `IDA_INSTALL_DIR`
-3. 代码中的当前内置回退值 `E:\IDA_Pro\IDA9.3`
-
-## 安装
-
-先安装当前项目：
+- Python 3.11 或更高版本，以及 IDA Pro。Windows 使用 `ida.exe`、`idat.exe`，Linux 使用 `ida`、`idat`。
+- 无头会话要求 IDA 9.4 或更高版本提供的 `ida_kernwin.serve`；较早版本可使用图形界面。
+- 单独安装上游 [ida-pro-mcp](https://github.com/mrexodia/ida-pro-mcp) 及 IDA 插件。
 
 ```powershell
-python -m venv .venv
-.venv\Scripts\Activate.ps1
 pip install -e .
-```
-
-再安装上游 `ida-pro-mcp` 包和 IDA 插件：
-
-```powershell
-pip uninstall ida-pro-mcp
 pip install https://github.com/mrexodia/ida-pro-mcp/archive/refs/heads/main.zip
 ida-pro-mcp --install
 ```
 
-上游文档说明，执行 `ida-pro-mcp --install` 之后，需要完整重启 IDA 和 MCP 客户端，安装结果才会生效。
+安装插件后重启 IDA 和 MCP 客户端。`autorun.py` 从 IDA 用户插件目录加载 `ida_mcp`。
 
-在仓库根目录下，也可以直接使用附带的启动脚本：
-
-```powershell
-.\ida_pro_agent.cmd --help
-```
-
-## 启动网关
-
-### stdio 传输
-
-`stdio` 是默认传输方式。把服务注册到 MCP 客户端时，一般优先使用这一种。
+## 本地模式
 
 ```powershell
-ida_pro_agent 
-  --workspace-root C:\work\ida-projects 
-  --ida-install-dir "C:\Program Files\IDA Pro 9.3"
+python -m ida_pro_agent --ida-install-dir 'C:\Program Files\IDA Pro 9.4'
 ```
 
-等价的模块启动方式：
+默认使用 `stdio`，标准输出专用于 MCP 消息。仓库同时提供 `ida-pro-agent.cmd` 启动脚本。
 
-```powershell
-python -m ida_pro_agent 
-  --workspace-root C:\work\ida-projects 
-  --ida-install-dir "C:\Program Files\IDA Pro 9.3"
-```
-
-一个 MCP 客户端配置示例：
+MCP 客户端配置示例：
 
 ```json
 {
   "mcpServers": {
     "ida_pro_agent": {
-      "command": "ida_pro_agent",
-      "args": [
-        "--workspace-root",
-        "C:\\work\\ida-projects",
-        "--ida-install-dir",
-        "C:\\Program Files\\IDA Pro 9.3"
-      ]
+      "command": "python",
+      "args": ["-m", "ida_pro_agent", "--ida-install-dir", "C:\\Program Files\\IDA Pro 9.4"]
     }
   }
 }
 ```
 
-### Streamable HTTP 传输
+本地模式使用绝对路径。调用 `ida_create_idb` 时指定 `input_path` 和 `output_path`，完成后将数据库路径传给 `ida_open_idb`。本地会话默认使用图形界面。
+
+本地模式也支持 HTTP：
 
 ```powershell
-ida_pro_agent 
-  --transport streamable-http 
-  --host 127.0.0.1 
-  --port 8765 
-  --workspace-root C:\work\ida-projects 
-  --ida-install-dir "C:\Program Files\IDA Pro 9.3"
+python -m ida_pro_agent --transport streamable-http --host 127.0.0.1 --port 8765 --ida-install-dir 'C:\Program Files\IDA Pro 9.4'
 ```
 
-使用这种方式时，网关会监听：
+## 服务端模式
 
-- `http://127.0.0.1:8765/mcp`
+在 IDA 所在主机编辑 `ida-pro-agent.toml`：
 
-## 命令行参数
+```toml
+[server]
+host = "0.0.0.0"
+port = 8765
+idb_dir = "./idb"
+headless = true
 
-| 参数 | 默认值 | 说明 |
-| --- | --- | --- |
-| `--transport` | `stdio` | 网关传输方式，可选 `stdio` 或 `streamable-http` |
-| `--host` | `127.0.0.1` | 网关 HTTP 传输绑定的主机地址 |
-| `--port` | `8765` | 网关 HTTP 传输绑定的端口 |
-| `--workspace-root` | 项目根目录 | 递归扫描 `*.mcp.json` 会话清单时使用的根目录 |
-| `--ida-install-dir` | 自动检测 | IDA Pro 安装目录 |
-| `--autorun-script` | 打包的 `ida_pro_agent/autorun.py` | 传给 `ida.exe -S...` 的启动脚本 |
-| `--default-ida-host` | `127.0.0.1` | 新启动的下游 `ida_mcp` 服务默认监听地址 |
-| `--default-ida-port` | `13337` | 新启动的下游 `ida_mcp` 服务起始端口 |
-| `--default-ida-port-span` | `100` | 从起始端口继续扫描的包含式范围宽度 |
+[ida]
+install_dir = 'C:\Program Files\IDA Pro 9.4'
+```
+
+```powershell
+python -m ida_pro_agent --server --config .\ida-pro-agent.toml
+```
+
+客户端连接 `http://<服务器地址>:8765/mcp`。相对 `idb_dir` 根据配置文件所在目录解析。服务端文件操作使用该目录内的相对路径，文件访问限制在此目录内。`ida_create_idb` 自动在目录根部保存 `<输入文件名主干>.i64`，也可通过 `output_path` 指定子目录或 `.idb` 扩展名。默认复用已有数据库，`overwrite=true` 时重新创建。
+
+服务端默认使用 `idat` 无头运行。将 `headless` 设置为 `false`，即可使用 `ida` 图形界面。Windows 上的程序名带 `.exe` 扩展名。
+
+认证为可选功能。在 TOML 中设置 `server.token` 或设置环境变量 `IDA_PRO_AGENT_TOKEN` 后，客户端发送 `Authorization: Bearer <令牌>`。环境变量优先。未设置令牌时，已连接客户端可管理文件并执行下游 IDA 工具，服务应仅供可信客户端访问；跨不可信网络使用时，应通过反向代理提供 HTTPS。
+
+## MCP 调用流程
+
+1. 首先调用 `ida_get_config`，读取 `mode`、`headless`、`idb_directory`、`path_format`、`create_output_path_required`、`create_execution`、`create_status_tool` 和传输分块大小。
+2. 服务端模式使用 `ida_list_files` 浏览目录，通过 `ida_upload_file` 上传二进制文件。
+3. 调用 `ida_create_idb`，立即获得 `job_id` 和目标数据库路径。
+4. 使用 `job_id` 调用 `ida_get_create_status`，直到 `status` 为 `completed` 或 `failed`。
+5. 使用 `ida_open_idb` 打开已完成的数据库。
+6. 使用 `ida_list_remote_tools` 查看工具，再通过 `ida_call_remote_tool` 和资源接口执行操作。
+7. 调用 `ida_close_session` 并设置 `save=true`，保存并关闭会话；使用 `ida_download_file` 下载数据库。
+
+服务端创建参数示例：
+
+```json
+{"input_path": "uploads/sample.bin"}
+```
+
+状态查询返回 `queued`、`running`、`completed` 或 `failed`，以及时间记录、`elapsed_sec`、`log_tail`（最近最多 8 KiB 日志）、`result` 和 `error`。创建任务依次执行，默认不设置分析时限，可通过正数 `timeout_sec` 限制每次 IDA 创建尝试的运行时间。任务记录保存在网关进程内，客户端断开后可重新连接并继续查询；创建期间需保持网关运行，重启网关后任务记录失效。
+
+文件使用 Base64 分块传输，每块最多 1 MiB。首次上传使用 `offset=0`，随后使用返回的 `next_offset` 追加；覆盖已有文件需在首块设置 `overwrite=true`。下载根据 `next_offset` 继续，直到 `eof=true`。文件操作会保护已知活动会话的数据库，以及待执行、执行中的创建任务使用的文件。删除目录要求目录为空。
 
 ## MCP 工具
 
-网关当前暴露以下 MCP 工具：
-
-| 工具 | 作用 |
+| 工具 | 用途 |
 | --- | --- |
-| `ida_list_sessions` | 列出已知的 IDA 会话，并可返回当前选择状态 |
-| `ida_scan_sessions` | 扫描端口范围并登记可访问的 IDA 会话 |
-| `ida_connect_streamable_http` | 连接一个已经存在的下游 `ida_mcp` Streamable HTTP 地址 |
-| `ida_use_session` | 为当前 MCP 客户端选择活动会话 |
-| `ida_get_active_session` | 返回当前活动会话 |
-| `ida_clear_active_session` | 清除当前活动会话选择 |
-| `ida_create_idb` | 使用无界面 IDA 从输入二进制创建数据库 |
-| `ida_open_idb` | 启动 IDA、执行 `autorun.py`、等待会话上线，并且可以自动选中 |
-| `ida_close_session` | 按需先保存数据库，再结束目标 IDA 进程 |
-| `ida_list_remote_tools` | 列出所选下游 `ida_mcp` 会话提供的工具 |
-| `ida_list_remote_resources` | 列出所选下游会话提供的资源 |
-| `ida_list_remote_resource_templates` | 列出所选下游会话提供的资源模板 |
-| `ida_read_remote_resource` | 读取所选下游会话中的资源 |
-| `ida_call_remote_tool` | 调用所选下游会话中的任意工具 |
+| `ida_get_config` | 查询工作模式、路径规则、启动方式和创建流程。 |
+| `ida_list_files` | 浏览文件与目录，支持 `offset`、`limit` 分页。 |
+| `ida_create_directory` | 创建目录及缺失的父目录。 |
+| `ida_move_file` | 移动或重命名文件、目录，目标位置必须为空。 |
+| `ida_delete_file` | 删除文件或空目录。 |
+| `ida_upload_file` / `ida_download_file` | Base64 分块上传、下载。 |
+| `ida_create_idb` | 提交后台数据库创建任务。 |
+| `ida_get_create_status` | 查询创建状态、近期日志和最终结果。 |
+| `ida_open_idb` | 打开数据库并按需选择会话。 |
+| `ida_list_sessions` / `ida_scan_sessions` | 列出已知会话，或扫描端口发现会话。 |
+| `ida_connect_streamable_http` | 连接已有下游 MCP 地址。 |
+| `ida_use_session` | 为当前客户端选择活动会话。 |
+| `ida_get_active_session` / `ida_clear_active_session` | 查询或清除活动会话选择。 |
+| `ida_close_session` | 按需保存数据库并终止 IDA。 |
+| `ida_list_remote_tools` | 列出下游工具。 |
+| `ida_list_remote_resources` / `ida_list_remote_resource_templates` | 列出下游资源及模板。 |
+| `ida_read_remote_resource` | 读取下游资源。 |
+| `ida_call_remote_tool` | 调用下游工具。 |
 
-## 常见流程
+存在多个会话时应明确选择。会话引用支持会话编号、PID、端口、URL、数据库路径、数据库文件名或唯一模块名。
 
-1. 启动 `ida_pro_agent`
-2. 如果只有原始二进制，先调用 `ida_create_idb`
-3. 使用 `.i64` 或 `.idb` 路径调用 `ida_open_idb`
-4. 网关会启动 IDA、执行 `autorun.py`，并等待 `ida_mcp` 在可用端口上启动
-5. 使用 `ida_list_remote_tools` 查看下游能力
-6. 使用 `ida_call_remote_tool` 或资源相关接口访问所选会话
-7. 完成后调用 `ida_close_session` 保存并关闭 IDA 进程
+## 命令行参数
 
-如果同时存在多个活动会话，网关会要求显式选择；只有当前客户端已经选中过会话，或者当前只有一个活动会话时，才会自动解析目标。
+| 参数 | 默认行为 |
+| --- | --- |
+| `--server` | 默认本地模式，指定后使用服务端模式和 HTTP。 |
+| `--config` | 服务端默认读取当前目录的 `ida-pro-agent.toml`。 |
+| `--transport` | 本地为 `stdio`，服务端为 `streamable-http`。 |
+| `--host` / `--port` | 本地为 `127.0.0.1:8765`；服务端使用配置值，缺省为 `0.0.0.0:8765`。 |
+| `--ida-install-dir` | 依次使用 `[ida].install_dir`、`IDA_INSTALL_DIR`、内置路径 `E:\IDA_Pro\IDA9.3`。 |
+| `--autorun-script` | 打包的 `ida_pro_agent/autorun.py`。 |
+| `--default-ida-host` | `127.0.0.1`。 |
+| `--default-ida-port` | `13337`。 |
+| `--default-ida-port-span` | 起始端口之后的 100 个端口。 |
 
-## 会话清单
+命令行中的安装目录、HTTP 设置优先于配置文件。会话管理无需配置搜索目录，启动时读取指定数据库旁的 `<数据库>.mcp.json` 清单，也支持通过 IDA 端口范围发现会话。
 
-`ida_open_idb` 启动 IDA 之后，`autorun.py` 会在数据库文件旁边写入一个清单文件：
+## Linux Docker 部署
+
+在项目根目录的 `ida-linux` 中放置以下四个文件，将 Linux x64 安装程序重命名为 `installer.run`：
 
 ```text
-sample.i64.mcp.json
+ida-linux/
+  installer.run
+  idapro.hexlic
+  libida.so
+  libida32.so
 ```
 
-清单内容包含：
+构建会接受安装程序随附的 IDA 许可条款。在项目根目录执行：
 
-- 进程 ID
-- 主机和端口
-- `streamable_http_url`
-- `sse_url`
-- `config_url`
-- `idb_path`
-- `input_path`
-- 模块名
-- 启动时间
-
-网关会在 `workspace-root` 下递归扫描 `*.mcp.json`，跳过 `.git` 目录，忽略 PID 已经失效的陈旧清单，并且只登记实际可以探测到的会话。
-
-IDA 退出时，`autorun.py` 会尝试删除当前进程对应的清单文件。
-
-## 关闭会话
-
-`ida_close_session` 可以先调用下游 `idb_save` 保存数据库。
-
-关闭流程会先尝试通过下游 `py_eval` 执行：
-
-```python
-import idaapi
-idaapi.qexit(0)
+```console
+docker compose up -d --build
 ```
 
-如果进程仍然存在，并且 `force=True`，代码会继续调用 `taskkill`。这也是当前实现偏向 Windows 的原因之一。
+服务配置位于 `docker/ida-pro-agent.toml`。容器默认无头运行，数据库保存在 `ida-data` 卷的 `/data/idb`，客户端连接 `http://<服务器地址>:8765/mcp`。认证令牌使用环境变量 `IDA_PRO_AGENT_TOKEN`，可以留空。
 
 ## 测试
-
-当前单元测试可以这样执行：
 
 ```powershell
 python -m unittest discover -s tests
 ```
 
-现有测试覆盖配置解析、启动命令生成、清单解析和会话匹配逻辑。
+设置以下环境变量后，会同时运行使用真实 IDA 的上传、创建、查询、打开、工具转发、保存、关闭和下载测试：
+
+```powershell
+$env:IDA_PRO_AGENT_TEST_INSTALL_DIR = 'C:\Program Files\IDA Pro 9.4'
+python -m unittest discover -s tests
+```

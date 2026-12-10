@@ -2,23 +2,22 @@ from __future__ import annotations
 
 import os
 import re
+import signal
 import socket
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Iterable
 
 from .config import IdaAgentConfig
+from .files import resolve_file_path
 
 
-def ensure_idb_output_path(input_path: Path, output_path: str | Path | None) -> Path:
-    if output_path:
-        candidate = Path(output_path).expanduser().resolve()
-    else:
-        candidate = input_path.with_suffix(".i64")
-
+def ensure_idb_output_path(output_path: str | Path) -> Path:
+    candidate = resolve_file_path(output_path)
     if candidate.suffix.lower() not in {".i64", ".idb"}:
-        candidate = candidate.with_suffix(".i64")
+        raise ValueError("output_path must end in .i64 or .idb.")
     return candidate
 
 
@@ -30,21 +29,6 @@ def default_log_path(idb_path: Path, suffix: str) -> Path:
     return idb_path.with_name(f"{idb_path.name}.{suffix}.log")
 
 
-def find_created_database(expected_path: Path) -> Path | None:
-    candidates = [expected_path]
-    if expected_path.suffix.lower() not in {".i64", ".idb"}:
-        candidates.append(expected_path.with_suffix(".i64"))
-        candidates.append(expected_path.with_suffix(".idb"))
-    else:
-        other_suffix = ".idb" if expected_path.suffix.lower() == ".i64" else ".i64"
-        candidates.append(expected_path.with_suffix(other_suffix))
-
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate.resolve()
-    return None
-
-
 def build_create_idb_commands(
     config: IdaAgentConfig,
     *,
@@ -52,7 +36,7 @@ def build_create_idb_commands(
     output_path: Path,
     log_path: Path,
 ) -> list[list[str]]:
-    return [
+    commands = [
         [
             str(config.idat_exe),
             "-A",
@@ -70,21 +54,26 @@ def build_create_idb_commands(
             str(input_path),
         ],
     ]
+    return commands[:1] if config.headless else commands
 
 
 def create_idb(
     config: IdaAgentConfig,
     *,
     input_path: str | Path,
-    output_path: str | Path | None = None,
+    output_path: str | Path,
     overwrite: bool = False,
-    timeout_sec: float = 900.0,
+    timeout_sec: float | None = None,
 ) -> dict[str, Any]:
-    binary_path = Path(input_path).expanduser().resolve()
-    if not binary_path.exists():
+    binary_path = resolve_file_path(input_path)
+    if not binary_path.is_file():
         raise FileNotFoundError(f"Input file was not found: {binary_path}")
 
-    idb_path = ensure_idb_output_path(binary_path, output_path)
+    idb_path = ensure_idb_output_path(output_path)
+    if idb_path == binary_path or (idb_path.exists() and idb_path.samefile(binary_path)):
+        raise ValueError("input_path and output_path must refer to different files.")
+    if timeout_sec is not None and timeout_sec <= 0:
+        raise ValueError("timeout_sec must be positive.")
     log_path = default_log_path(idb_path, "create")
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -100,60 +89,64 @@ def create_idb(
         }
 
     attempts: list[dict[str, Any]] = []
-    if overwrite:
-        for candidate in {idb_path, idb_path.with_suffix(".idb"), idb_path.with_suffix(".i64")}:
-            if candidate.exists():
-                candidate.unlink()
-
-    for command in build_create_idb_commands(
-        config,
-        input_path=binary_path,
-        output_path=idb_path,
-        log_path=log_path,
-    ):
-        started_at = time.time()
-        try:
-            result = subprocess.run(
-                command,
-                cwd=str(config.ida_install_dir),
-                capture_output=True,
-                text=True,
-                timeout=timeout_sec,
-                check=False,
-            )
-            created_path = find_created_database(idb_path)
-            attempts.append(
-                {
-                    "command": command,
-                    "returncode": result.returncode,
-                    "stdout": result.stdout,
-                    "stderr": result.stderr,
-                    "duration_sec": round(time.time() - started_at, 3),
-                    "created_path": str(created_path) if created_path else None,
-                }
-            )
-            if created_path is not None:
-                return {
-                    "ok": True,
-                    "created": True,
-                    "reused_existing": False,
-                    "input_path": str(binary_path),
-                    "idb_path": str(created_path),
-                    "log_path": str(log_path),
-                    "attempts": attempts,
-                }
-        except subprocess.TimeoutExpired as exc:
-            attempts.append(
-                {
-                    "command": command,
-                    "returncode": None,
-                    "stdout": exc.stdout,
-                    "stderr": exc.stderr,
-                    "duration_sec": round(time.time() - started_at, 3),
-                    "created_path": None,
-                    "error": f"Timed out after {timeout_sec} seconds",
-                }
-            )
+    with tempfile.TemporaryDirectory(prefix=".ida-create-", dir=idb_path.parent) as staging:
+        staged_path = Path(staging) / idb_path.name
+        for command in build_create_idb_commands(
+            config,
+            input_path=binary_path,
+            output_path=staged_path,
+            log_path=log_path,
+        ):
+            if staged_path.exists():
+                staged_path.unlink()
+            started_at = time.time()
+            try:
+                result = subprocess.run(
+                    command,
+                    cwd=str(config.ida_install_dir),
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_sec,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                created = result.returncode == 0 and staged_path.is_file()
+                attempts.append(
+                    {
+                        "command": command,
+                        "returncode": result.returncode,
+                        "stdout": result.stdout,
+                        "stderr": result.stderr,
+                        "duration_sec": round(time.time() - started_at, 3),
+                        "created_path": str(idb_path) if created else None,
+                    }
+                )
+                if created:
+                    if overwrite:
+                        staged_path.replace(idb_path)
+                    else:
+                        os.link(staged_path, idb_path)
+                    return {
+                        "ok": True,
+                        "created": True,
+                        "reused_existing": False,
+                        "input_path": str(binary_path),
+                        "idb_path": str(idb_path),
+                        "log_path": str(log_path),
+                        "attempts": attempts,
+                    }
+            except subprocess.TimeoutExpired as exc:
+                attempts.append(
+                    {
+                        "command": command,
+                        "returncode": None,
+                        "stdout": exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else exc.stdout,
+                        "stderr": exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else exc.stderr,
+                        "duration_sec": round(time.time() - started_at, 3),
+                        "created_path": None,
+                        "error": f"Timed out after {timeout_sec} seconds",
+                    }
+                )
 
     return {
         "ok": False,
@@ -174,9 +167,13 @@ def launch_ida(
     port: int,
     port_span: int,
 ) -> dict[str, Any]:
-    database_path = Path(idb_path).expanduser().resolve()
-    if not database_path.exists():
+    database_path = resolve_file_path(idb_path)
+    if not database_path.is_file():
         raise FileNotFoundError(f"IDB file was not found: {database_path}")
+    if database_path.suffix.lower() not in {".i64", ".idb"}:
+        raise ValueError("idb_path must end in .i64 or .idb.")
+    if not 1 <= port <= port + port_span <= 65535:
+        raise ValueError("The IDA port range must be between 1 and 65535.")
 
     manifest_path = default_manifest_path(database_path)
     log_path = default_log_path(database_path, "launch")
@@ -185,20 +182,30 @@ def launch_ida(
     env["IDA_PRO_AGENT_PORT"] = str(port)
     env["IDA_PRO_AGENT_PORT_SPAN"] = str(port_span)
     env["IDA_PRO_AGENT_MANIFEST_PATH"] = str(manifest_path)
+    env["IDA_PRO_AGENT_HEADLESS"] = "1" if config.headless else "0"
 
     command = [
-        str(config.ida_exe),
+        str(config.idat_exe if config.headless else config.ida_exe),
+        *(["-A"] if config.headless else []),
         f"-L{log_path}",
         f"-S{config.autorun_script}",
         str(database_path),
     ]
-    creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    process = subprocess.Popen(
-        command,
-        cwd=str(config.ida_install_dir),
-        env=env,
-        creationflags=creationflags,
-    )
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(config.ida_install_dir),
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        if config.headless:
+            creationflags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        popen_kwargs["creationflags"] = creationflags
+    else:
+        popen_kwargs["start_new_session"] = True
+    process = subprocess.Popen(command, **popen_kwargs)
     return {
         "pid": process.pid,
         "command": command,
@@ -214,13 +221,26 @@ def is_pid_running(pid: int | None) -> bool:
     try:
         if os.name == "nt":
             import ctypes
+            from ctypes import wintypes
 
             kernel32 = ctypes.windll.kernel32
-            handle = kernel32.OpenProcess(0x1000, 0, pid)
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            handle = kernel32.OpenProcess(0x00100000, False, pid)
             if not handle:
                 return False
-            kernel32.CloseHandle(handle)
-            return True
+            try:
+                return kernel32.WaitForSingleObject(handle, 0) == 0x102
+            finally:
+                kernel32.CloseHandle(handle)
+        try:
+            exited, _ = os.waitpid(pid, os.WNOHANG)
+            if exited:
+                return False
+        except ChildProcessError:
+            pass
         os.kill(pid, 0)
         return True
     except OSError:
@@ -228,6 +248,27 @@ def is_pid_running(pid: int | None) -> bool:
 
 
 def terminate_process(pid: int, *, force: bool = False) -> dict[str, Any]:
+    if os.name != "nt":
+        def send(sig: int) -> None:
+            try:
+                os.killpg(pid, sig)
+            except (AttributeError, ProcessLookupError):
+                try:
+                    os.kill(pid, sig)
+                except ProcessLookupError:
+                    pass
+
+        send(signal.SIGTERM)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and is_pid_running(pid):
+            time.sleep(0.1)
+        if is_pid_running(pid) and force:
+            send(signal.SIGKILL)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and is_pid_running(pid):
+                time.sleep(0.1)
+        return {"ok": not is_pid_running(pid), "pid": pid, "force": force}
+
     graceful = subprocess.run(
         ["taskkill", "/PID", str(pid), "/T"],
         capture_output=True,
@@ -235,19 +276,10 @@ def terminate_process(pid: int, *, force: bool = False) -> dict[str, Any]:
         check=False,
     )
     time.sleep(0.5)
-    if not force and not is_pid_running(pid):
+    running = is_pid_running(pid)
+    if not running or not force:
         return {
-            "ok": True,
-            "pid": pid,
-            "force": False,
-            "returncode": graceful.returncode,
-            "stdout": graceful.stdout,
-            "stderr": graceful.stderr,
-        }
-
-    if not is_pid_running(pid):
-        return {
-            "ok": graceful.returncode == 0,
+            "ok": not running,
             "pid": pid,
             "force": False,
             "returncode": graceful.returncode,
@@ -263,7 +295,7 @@ def terminate_process(pid: int, *, force: bool = False) -> dict[str, Any]:
     )
     time.sleep(0.5)
     return {
-        "ok": forced.returncode == 0 and not is_pid_running(pid),
+        "ok": not is_pid_running(pid),
         "pid": pid,
         "force": True,
         "returncode": forced.returncode,

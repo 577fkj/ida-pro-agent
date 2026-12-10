@@ -1,16 +1,21 @@
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import anyio
+from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import Context, FastMCP
 
+from .auth import BearerTokenVerifier
 from .config import IdaAgentConfig
+from .files import MAX_CHUNK_SIZE, download_file, resolve_file_path, upload_file
+from .jobs import IdaCreateJobs
 from .launcher import (
-    create_idb,
     default_manifest_path,
+    ensure_idb_output_path,
     is_pid_running,
     launch_ida,
     listening_pids_by_ports,
@@ -27,6 +32,7 @@ class IdaGateway:
         self.sessions: dict[str, IdaSessionRecord] = {}
         self.remote_clients: dict[str, RemoteMcpClient] = {}
         self.active_sessions_by_client: dict[int, str] = {}
+        self.create_jobs = IdaCreateJobs(config)
 
     def _record_is_live(self, record: IdaSessionRecord) -> bool:
         if not record.alive:
@@ -45,6 +51,34 @@ class IdaGateway:
         for client_key, session_id in list(self.active_sessions_by_client.items()):
             if session_id not in live_ids:
                 self.active_sessions_by_client.pop(client_key, None)
+
+    def resolve_path(self, value: str, *, allow_root: bool = False) -> Path:
+        if not self.config.server_mode:
+            return resolve_file_path(value)
+        root = self.config.idb_dir
+        if root is None:
+            raise ValueError("The server database directory is not configured.")
+        candidate = Path(value).expanduser()
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        candidate = candidate.resolve()
+        if not candidate.is_relative_to(root) or (candidate == root and not allow_root):
+            raise ValueError("The path must stay inside the server database directory.")
+        return candidate
+
+    def display_path(self, path: Path) -> str:
+        if self.config.server_mode and self.config.idb_dir is not None:
+            return path.relative_to(self.config.idb_dir).as_posix()
+        return str(path)
+
+    def ensure_not_open(self, path: Path) -> None:
+        if self.create_jobs.is_pending(path):
+            raise ValueError("Wait for the database creation task to finish before modifying this file or directory.")
+        for record in self.sessions.values():
+            if record.idb_path and self._record_is_live(record):
+                database = Path(record.idb_path).resolve()
+                if database == path or database.is_relative_to(path):
+                    raise ValueError("Close the IDA session before modifying its database or directory.")
 
     def client_key(self, ctx: Context) -> int:
         return id(ctx.request_context.session)
@@ -99,27 +133,6 @@ class IdaGateway:
         self.sessions[record.session_id] = record
         return record
 
-    async def discover_manifest_sessions(self) -> list[IdaSessionRecord]:
-        records: list[IdaSessionRecord] = []
-        for path in sorted(self.config.workspace_root.rglob("*.mcp.json")):
-            if ".git" in path.parts:
-                continue
-            manifest = load_manifest(path)
-            if manifest is None:
-                continue
-            if manifest.pid is not None and not is_pid_running(manifest.pid):
-                continue
-            try:
-                record = await self._probe_remote(
-                    manifest.streamable_http_url,
-                    source="manifest",
-                    seed=manifest.to_dict(),
-                )
-            except Exception:
-                continue
-            records.append(record)
-        return records
-
     async def scan_port_sessions(
         self,
         *,
@@ -130,13 +143,13 @@ class IdaGateway:
         host = host or self.config.default_host
         first_port = port_start if port_start is not None else self.config.default_port
         last_port = port_end if port_end is not None else self.config.default_port + self.config.default_port_span
-        open_ports = scan_open_ports(
-            host,
-            port_start=first_port,
-            port_end=last_port,
-            timeout_sec=self.config.scan_connect_timeout,
+        if not 1 <= first_port <= last_port <= 65535:
+            raise ValueError("The IDA port range must be between 1 and 65535.")
+        open_ports = await anyio.to_thread.run_sync(
+            partial(scan_open_ports, host, port_start=first_port, port_end=last_port,
+                    timeout_sec=self.config.scan_connect_timeout)
         )
-        port_to_pid = listening_pids_by_ports(open_ports)
+        port_to_pid = await anyio.to_thread.run_sync(listening_pids_by_ports, open_ports)
 
         records: list[IdaSessionRecord] = []
         for port in open_ports:
@@ -160,7 +173,7 @@ class IdaGateway:
         port_start: int | None = None,
         port_end: int | None = None,
     ) -> list[IdaSessionRecord]:
-        discovered = {record.session_id: record for record in await self.discover_manifest_sessions()}
+        discovered: dict[str, IdaSessionRecord] = {}
         if scan_ports:
             for record in await self.scan_port_sessions(
                 host=host,
@@ -240,6 +253,10 @@ class IdaGateway:
         needle = ref.strip()
         if not needle:
             raise ValueError("Session reference cannot be empty.")
+        try:
+            path_ref = str(self.resolve_path(needle))
+        except ValueError:
+            path_ref = needle
 
         for record in self.sessions.values():
             if not self._record_is_live(record):
@@ -257,7 +274,7 @@ class IdaGateway:
             if needle in candidates:
                 matches.append(record)
                 continue
-            if record.idb_path and same_path(needle, record.idb_path):
+            if record.idb_path and same_path(path_ref, record.idb_path):
                 matches.append(record)
 
         if not matches:
@@ -281,13 +298,17 @@ class IdaGateway:
         timeout_sec: float,
         port_start: int,
         port_end: int,
+        host: str | None = None,
+        pid: int | None = None,
     ) -> IdaSessionRecord:
         deadline = anyio.current_time() + timeout_sec
         manifest_path = default_manifest_path(Path(idb_path))
 
         while anyio.current_time() < deadline:
+            if pid is not None and not is_pid_running(pid):
+                raise RuntimeError(f"IDA process {pid} exited before its MCP server became available.")
             manifest = load_manifest(manifest_path)
-            if manifest is not None:
+            if manifest is not None and (pid is None or manifest.pid == pid):
                 try:
                     record = await self._probe_remote(
                         manifest.streamable_http_url,
@@ -300,7 +321,7 @@ class IdaGateway:
                     pass
 
             scanned = await self.scan_port_sessions(
-                host=self.config.default_host,
+                host=host or self.config.default_host,
                 port_start=port_start,
                 port_end=port_end,
             )
@@ -368,19 +389,87 @@ def create_server(
     *,
     transport_host: str = "127.0.0.1",
     transport_port: int = 8765,
+    auth_token: str | None = None,
 ) -> FastMCP:
+    url_host = f"[{transport_host}]" if ":" in transport_host else transport_host
+    base_url = f"http://{url_host}:{transport_port}"
     gateway = IdaGateway(config)
     server = FastMCP(
         name="ida_pro_agent",
         instructions=(
-            "Manage IDA launches, create IDB files, select an active IDA session, "
-            "and proxy ida_mcp tools/resources through cached Streamable HTTP clients."
+            "Call ida_get_config first to determine local or server mode and path rules. "
+            "Manage IDA sessions and proxy ida_mcp tools/resources. "
+            "In server mode, browse files with ida_list_files and use paths relative to the database directory; "
+            "ida_create_idb chooses its output path automatically. In local mode, provide absolute input and output paths."
+            " Database creation returns job_id immediately; poll ida_get_create_status until completed before opening the database."
         ),
         host=transport_host,
         port=transport_port,
         streamable_http_path="/mcp",
-        log_level="ERROR"
+        log_level="ERROR",
+        token_verifier=BearerTokenVerifier(auth_token) if auth_token else None,
+        auth=AuthSettings(issuer_url=base_url, resource_server_url=f"{base_url}/mcp") if auth_token else None,
     )
+
+    @server.tool(name="ida_get_config", description="Get local/server mode, path rules, database storage, and GUI/headless launch mode before other calls.")
+    async def ida_get_config() -> dict[str, Any]:
+        return {
+            "mode": "server" if config.server_mode else "local",
+            "headless": config.headless,
+            "idb_directory": str(config.idb_dir) if config.server_mode else None,
+            "path_format": "relative_to_idb_directory" if config.server_mode else "absolute",
+            "create_output_path_required": not config.server_mode,
+            "create_execution": "background",
+            "create_status_tool": "ida_get_create_status",
+            "max_transfer_chunk_bytes": MAX_CHUNK_SIZE,
+        }
+
+    @server.tool(name="ida_list_files", description="List files and directories. Server paths are relative to its database directory; an empty path lists the root. Local mode requires an absolute path.")
+    async def ida_list_files(path: str = "", offset: int = 0, limit: int = 200) -> dict[str, Any]:
+        directory = gateway.resolve_path(path, allow_root=True)
+        if offset < 0 or not 1 <= limit <= 1000:
+            raise ValueError("offset must be non-negative and limit must be between 1 and 1000.")
+
+        def list_entries() -> dict[str, Any]:
+            entries = sorted(directory.iterdir(), key=lambda entry: (not entry.is_dir(), entry.name.lower()))
+            items = []
+            for entry in entries[offset:offset + limit]:
+                if config.server_mode and not entry.resolve().is_relative_to(config.idb_dir):
+                    continue
+                stat = entry.stat()
+                items.append({
+                    "name": entry.name, "path": gateway.display_path(entry),
+                    "type": "directory" if entry.is_dir() else "file",
+                    "size": stat.st_size if entry.is_file() else None, "modified_at": stat.st_mtime,
+                })
+            next_offset = offset + limit if offset + limit < len(entries) else None
+            return {"path": gateway.display_path(directory), "entries": items, "next_offset": next_offset}
+
+        return await anyio.to_thread.run_sync(list_entries)
+
+    @server.tool(name="ida_create_directory", description="Create a directory and any missing parents using the current mode's path rules.")
+    async def ida_create_directory(path: str) -> dict[str, Any]:
+        directory = gateway.resolve_path(path)
+        await anyio.to_thread.run_sync(partial(directory.mkdir, parents=True, exist_ok=True))
+        return {"path": gateway.display_path(directory)}
+
+    @server.tool(name="ida_move_file", description="Move or rename a file or directory. The destination must not exist; close affected IDA sessions first.")
+    async def ida_move_file(path: str, destination: str) -> dict[str, Any]:
+        source = gateway.resolve_path(path)
+        target = gateway.resolve_path(destination)
+        gateway.ensure_not_open(source)
+        gateway.ensure_not_open(target)
+        if target.exists():
+            raise FileExistsError(f"Destination already exists: {destination}")
+        await anyio.to_thread.run_sync(source.rename, target)
+        return {"path": gateway.display_path(target)}
+
+    @server.tool(name="ida_delete_file", description="Delete a file or an empty directory. Close affected IDA sessions first.")
+    async def ida_delete_file(path: str) -> dict[str, Any]:
+        target = gateway.resolve_path(path)
+        gateway.ensure_not_open(target)
+        await anyio.to_thread.run_sync(target.rmdir if target.is_dir() else target.unlink)
+        return {"deleted": True, "path": gateway.display_path(target)}
 
     @server.tool(name="ida_list_sessions", description="List known IDA sessions. Scans the configured port range by default.")
     async def ida_list_sessions(
@@ -474,22 +563,71 @@ def create_server(
         gateway.clear_session(gateway.client_key(ctx))
         return {"ok": True}
 
-    @server.tool(name="ida_create_idb", description="Create an IDB file from a raw input binary using headless IDA.")
+    @server.tool(name="ida_upload_file", description="Upload a Base64 chunk (at most 1 MiB). Use current mode's path rules; append with next_offset. overwrite applies only at offset 0.")
+    async def ida_upload_file(
+        path: str,
+        data_base64: str,
+        offset: int = 0,
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
+        target = gateway.resolve_path(path)
+        gateway.ensure_not_open(target)
+        result = await anyio.to_thread.run_sync(
+            partial(upload_file, str(target), data_base64, offset=offset, overwrite=overwrite)
+        )
+        result["path"] = gateway.display_path(target)
+        return result
+
+    @server.tool(name="ida_download_file", description="Download a Base64 chunk using current mode's path rules. Continue with next_offset until eof is true; save and close IDA before downloading a database.")
+    async def ida_download_file(
+        path: str,
+        offset: int = 0,
+        length: int = MAX_CHUNK_SIZE,
+    ) -> dict[str, Any]:
+        target = gateway.resolve_path(path)
+        result = await anyio.to_thread.run_sync(partial(download_file, str(target), offset=offset, length=length))
+        result["path"] = gateway.display_path(target)
+        return result
+
+    def job_response(job: dict[str, Any]) -> dict[str, Any]:
+        if config.server_mode:
+            for key in ("input_path", "idb_path", "log_path"):
+                job[key] = gateway.display_path(Path(job[key]))
+            if job.get("result"):
+                job["result"] = dict(job["result"])
+                for key in ("input_path", "idb_path", "log_path"):
+                    job["result"][key] = gateway.display_path(Path(job["result"][key]))
+        return job
+
+    @server.tool(name="ida_get_create_status", description="Query a background database creation task by job_id. Returns queued/running/completed/failed status, elapsed time, recent IDA log output and final result. Poll until completed or failed.")
+    async def ida_get_create_status(job_id: str) -> dict[str, Any]:
+        return job_response(await anyio.to_thread.run_sync(gateway.create_jobs.get, job_id))
+
+    @server.tool(name="ida_create_idb", description="Start background IDB creation and return job_id immediately; poll ida_get_create_status before opening. Server mode uses relative paths and automatically saves to <input_stem>.i64; local mode requires absolute input_path and output_path.")
     async def ida_create_idb(
         input_path: str,
         output_path: str | None = None,
         overwrite: bool = False,
-        timeout_sec: float = 900.0,
+        timeout_sec: float | None = None,
     ) -> dict[str, Any]:
-        return create_idb(
-            config,
-            input_path=input_path,
-            output_path=output_path,
-            overwrite=overwrite,
-            timeout_sec=timeout_sec,
-        )
+        binary = gateway.resolve_path(input_path)
+        if not binary.is_file():
+            raise FileNotFoundError(f"Input file was not found: {input_path}")
+        if timeout_sec is not None and timeout_sec <= 0:
+            raise ValueError("timeout_sec must be positive.")
+        if output_path is None:
+            if not config.server_mode:
+                raise ValueError("output_path is required in local mode. Call ida_get_config for path rules.")
+            output_path = binary.with_suffix(".i64").name
+        target = ensure_idb_output_path(gateway.resolve_path(output_path))
+        if target == binary or (target.exists() and target.samefile(binary)):
+            raise ValueError("input_path and output_path must refer to different files.")
+        gateway.ensure_not_open(target)
+        return job_response(gateway.create_jobs.submit(
+            input_path=binary, output_path=target, overwrite=overwrite, timeout_sec=timeout_sec,
+        ))
 
-    @server.tool(name="ida_open_idb", description="Launch IDA with autorun.py, wait for the MCP session, and optionally select it.")
+    @server.tool(name="ida_open_idb", description="Open an IDB using current mode's path rules and configured GUI/headless mode, wait for MCP, and optionally select the session.")
     async def ida_open_idb(
         idb_path: str,
         timeout_sec: float = 120.0,
@@ -499,21 +637,28 @@ def create_server(
         select: bool = True,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
+        database_path = gateway.resolve_path(idb_path)
+        if gateway.create_jobs.is_pending(database_path):
+            raise ValueError("Wait for ida_get_create_status to report completed before opening this database.")
+        if timeout_sec <= 0:
+            raise ValueError("timeout_sec must be positive.")
+        for existing in gateway.sessions.values():
+            if same_path(existing.idb_path, str(database_path)) and gateway._record_is_live(existing):
+                raise ValueError("This database already has a live session. Select it with ida_use_session.")
         resolved_host = host or config.default_host
         first_port = port_start if port_start is not None else config.default_port
         span = port_span if port_span is not None else config.default_port_span
-        launch = launch_ida(
-            config,
-            idb_path=idb_path,
-            host=resolved_host,
-            port=first_port,
-            port_span=span,
+        launch = await anyio.to_thread.run_sync(
+            partial(launch_ida, config, idb_path=database_path, host=resolved_host,
+                    port=first_port, port_span=span)
         )
         record = await gateway.wait_for_session(
-            idb_path=str(Path(idb_path).expanduser().resolve()),
+            idb_path=str(database_path),
             timeout_sec=timeout_sec,
             port_start=first_port,
             port_end=first_port + span,
+            host=resolved_host,
+            pid=launch["pid"],
         )
         client_key = gateway.client_key(ctx) if ctx is not None else None
         if select and client_key is not None:
@@ -540,6 +685,8 @@ def create_server(
         save_result = None
         if save:
             save_result = await gateway.proxy_call_tool(record, name="idb_save", arguments={})
+            if save_result["is_error"] or (save_result.get("structured_content") or {}).get("ok") is False:
+                raise RuntimeError("IDA could not save the database; the session remains open.")
 
         pid = record.pid
         if pid is None and record.port is not None:
@@ -556,11 +703,6 @@ def create_server(
                     name="py_eval",
                     arguments={"code": code},
                 )
-                deadline = anyio.current_time() + max(graceful_timeout_sec, 0.0)
-                while anyio.current_time() < deadline:
-                    if not is_pid_running(pid):
-                        break
-                    await anyio.sleep(0.5)
                 graceful_result = {
                     "tool": "py_eval",
                     "tool_result": tool_call,
@@ -569,6 +711,12 @@ def create_server(
                 }
             except Exception as exc:
                 graceful_result = {"tool": None, "exited": False, "error": str(exc)}
+            deadline = anyio.current_time() + max(graceful_timeout_sec, 0.0)
+            while anyio.current_time() < deadline:
+                if not is_pid_running(pid):
+                    break
+                await anyio.sleep(0.5)
+            graceful_result["exited"] = not is_pid_running(pid)
 
         if not is_pid_running(pid):
             terminate_result = {
@@ -580,8 +728,8 @@ def create_server(
                 "stderr": "",
             }
         else:
-            terminate_result = terminate_process(pid, force=force)
-        record.alive = False
+            terminate_result = await anyio.to_thread.run_sync(partial(terminate_process, pid, force=force))
+        record.alive = not terminate_result["ok"]
         for key, value in list(gateway.active_sessions_by_client.items()):
             if value == record.session_id:
                 gateway.active_sessions_by_client.pop(key, None)

@@ -8,6 +8,7 @@ Environment variables:
     IDA_PRO_AGENT_PORT
     IDA_PRO_AGENT_PORT_SPAN
     IDA_PRO_AGENT_MANIFEST_PATH
+    IDA_PRO_AGENT_HEADLESS
 """
 
 from __future__ import annotations
@@ -24,14 +25,19 @@ import ida_loader
 import ida_nalt
 
 
-APPDATA_PLUGIN_DIR = Path(os.getenv("APPDATA", "")) / "Hex-Rays" / "IDA Pro" / "plugins"
+if os.name == "nt":
+    PLUGIN_DIRS = [Path(os.getenv("APPDATA", "")) / "Hex-Rays" / "IDA Pro" / "plugins"]
+else:
+    idausr = Path(os.getenv("IDAUSR", Path.home() / ".idapro"))
+    PLUGIN_DIRS = [idausr / "plugins"]
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 13337
 DEFAULT_PORT_SPAN = 100
 _MANIFEST_PATH: Path | None = None
 
-if str(APPDATA_PLUGIN_DIR) not in sys.path:
-    sys.path.append(str(APPDATA_PLUGIN_DIR))
+for plugin_dir in PLUGIN_DIRS:
+    if str(plugin_dir) not in sys.path:
+        sys.path.append(str(plugin_dir))
 
 
 def unload_package(package_name: str) -> None:
@@ -187,5 +193,15 @@ class ReadyHooks(ida_kernwin.UI_Hooks):
 
 atexit.register(cleanup_manifest)
 
-_hooks = ReadyHooks()
-_hooks.hook()
+if os.getenv("IDA_PRO_AGENT_HEADLESS") == "1":
+    import ida_auto
+
+    if not hasattr(ida_kernwin, "serve"):
+        raise RuntimeError("Headless sessions require ida_kernwin.serve (IDA 9.4+). Set server.headless = false to use the GUI.")
+    ida_auto.auto_wait()
+    start_mcp_server()
+    if _MANIFEST_PATH is not None:
+        ida_kernwin.serve()
+else:
+    _hooks = ReadyHooks()
+    _hooks.hook()
