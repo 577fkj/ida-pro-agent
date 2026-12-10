@@ -8,7 +8,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     IDAUSR=/root/.idapro
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 python3-venv libpython3.11 ca-certificates libglib2.0-0 libfontconfig1 libx11-6 libxext6 libxrender1 libxcb1 libxkbcommon0 \
+    && apt-get install -y --no-install-recommends python3 python3-venv libpython3.11 ca-certificates libcurl4 libglib2.0-0 libfontconfig1 libx11-6 libxext6 libxrender1 libxcb1 libxkbcommon0 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
