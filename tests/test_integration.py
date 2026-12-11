@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import os
 import socket
 import subprocess
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 import anyio
@@ -15,6 +17,10 @@ import httpx
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
+
+from ida_pro_agent.config import IdaAgentConfig
+from ida_pro_agent.launcher import create_idb, is_pid_running, launch_ida, terminate_process
+from ida_pro_agent.remote import RemoteMcpClient
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -49,6 +55,89 @@ class StdioIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(os.getenv("IDA_PRO_AGENT_TEST_INSTALL_DIR"), "Requires IDA_PRO_AGENT_TEST_INSTALL_DIR")
 class LiveIdaTests(unittest.TestCase):
+    def test_crashed_database_reopens_without_prompts(self) -> None:
+        config = IdaAgentConfig.from_inputs(ida_install_dir=os.environ["IDA_PRO_AGENT_TEST_INSTALL_DIR"])
+        with tempfile.TemporaryDirectory(prefix="ida-recovery-") as temp:
+            root = Path(temp)
+            database = root / "sample.i64"
+            created = create_idb(config, input_path=sys.executable, output_path=database, timeout_sec=120)
+            self.assertTrue(created["ok"], created)
+            crash = root / "crash.py"
+            crash.write_text(
+                "import ida_bytes, ida_ida, ida_loader, os\n"
+                "ida_bytes.set_cmt(ida_ida.inf_get_min_ea(), 'unsaved recovery test', False)\n"
+                "ida_loader.flush_buffers()\n"
+                "os._exit(0)\n", encoding="utf-8",
+            )
+            modes = (True, False) if os.name == "nt" or os.getenv("DISPLAY") else (True,)
+            for headless in modes:
+                with self.subTest(headless=headless):
+                    crashed = subprocess.run(
+                        [str(config.idat_exe), "-A", f"-L{root / 'crash.log'}", f"-S{crash}", str(database)],
+                        capture_output=True, timeout=45,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    self.assertEqual(crashed.returncode, 0, crashed.stderr)
+                    self.assertTrue(database.with_suffix(".id0").is_file())
+                    originals = {path.name: path.read_bytes() for path in root.iterdir()
+                                 if path.suffix in {".i64", ".id0", ".id1", ".id2", ".nam", ".til"}}
+                    with socket.socket() as listener:
+                        listener.bind(("127.0.0.1", 0))
+                        port = listener.getsockname()[1]
+                    launched = launch_ida(replace(config, headless=headless), idb_path=database,
+                                          host="127.0.0.1", port=port, port_span=0)
+                    pid = launched["pid"]
+                    client = None
+                    try:
+                        backup = Path(launched["recovery_backup_path"])
+                        for name, content in originals.items():
+                            self.assertEqual((backup / name).read_bytes(), content)
+                        deadline = time.monotonic() + 45
+                        manifest = Path(launched["manifest_path"])
+                        while time.monotonic() < deadline and is_pid_running(pid):
+                            if manifest.is_file():
+                                break
+                            time.sleep(0.1)
+                        else:
+                            self.fail(Path(launched["log_path"]).read_text(errors="replace"))
+                        endpoint = json.loads(manifest.read_text(encoding="utf-8"))["streamable_http_url"]
+                        client = RemoteMcpClient(endpoint, request_timeout=5, read_timeout=10)
+                        result = client.call_tool("py_eval", {"code":
+                            "import ida_bytes, ida_ida\n"
+                            "assert ida_bytes.get_cmt(ida_ida.inf_get_min_ea(), False) != 'unsaved recovery test'\n"
+                            "print('reopened')"})
+                        self.assertFalse(result.get("isError"), result)
+                        self.assertEqual(result["structuredContent"]["stderr"], "", result)
+                        self.assertIn("reopened", result["structuredContent"]["stdout"], result)
+                        if not headless:
+                            batch_result = root / "batch.txt"
+                            result = client.call_tool("py_eval", {"code":
+                                "import ida_kernwin\n"
+                                "def capture_batch():\n"
+                                "    import ida_kernwin\n"
+                                f"    with open({str(batch_result)!r}, 'w') as stream:\n"
+                                "        stream.write(str(int(ida_kernwin.cvar.batch)))\n"
+                                "    return -1\n"
+                                "ida_kernwin.register_timer(50, capture_batch)"})
+                            self.assertEqual(result["structuredContent"]["stderr"], "", result)
+                            deadline = time.monotonic() + 5
+                            while not batch_result.is_file() and time.monotonic() < deadline:
+                                time.sleep(0.05)
+                            self.assertEqual(batch_result.read_text(), "0")
+                    finally:
+                        try:
+                            if client is not None:
+                                try:
+                                    client.call_tool("py_eval", {"code": "import ida_pro\nida_pro.qexit(0)"})
+                                except httpx.TransportError:
+                                    pass
+                            deadline = time.monotonic() + 15
+                            while is_pid_running(pid) and time.monotonic() < deadline:
+                                time.sleep(0.1)
+                        finally:
+                            if is_pid_running(pid):
+                                terminate_process(pid, force=True)
+
     def test_authenticated_remote_ida_workflow(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ida-live-") as temp:
             root = Path(temp)

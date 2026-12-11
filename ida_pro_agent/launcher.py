@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -175,6 +176,19 @@ def launch_ida(
     if not 1 <= port <= port + port_span <= 65535:
         raise ValueError("The IDA port range must be between 1 and 65535.")
 
+    components = [
+        path for suffix in (".id0", ".id1", ".id2", ".nam", ".til")
+        if (path := database_path.with_suffix(suffix)).is_file()
+    ]
+    recovery_backup_path = None
+    if components:
+        recovery_backup_path = Path(tempfile.mkdtemp(
+            prefix=f"{database_path.name}.recovery-", dir=database_path.parent,
+        ))
+        # Autonomous startup restores the packed database and discards unpacked changes.
+        for path in (database_path, *components):
+            shutil.copy2(path, recovery_backup_path / path.name)
+
     manifest_path = default_manifest_path(database_path)
     log_path = default_log_path(database_path, "launch")
     env = os.environ.copy()
@@ -186,7 +200,7 @@ def launch_ida(
 
     command = [
         str(config.idat_exe if config.headless else config.ida_exe),
-        *(["-A"] if config.headless else []),
+        *(["-A"] if config.headless or components else []),
         f"-L{log_path}",
         f"-S{config.autorun_script}",
         str(database_path),
@@ -212,6 +226,7 @@ def launch_ida(
         "idb_path": str(database_path),
         "manifest_path": str(manifest_path),
         "log_path": str(log_path),
+        "recovery_backup_path": str(recovery_backup_path) if recovery_backup_path else None,
     }
 
 

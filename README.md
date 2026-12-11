@@ -82,6 +82,8 @@ Authentication is optional. To enable it, set `server.token` in the TOML file or
 6. Inspect `ida_list_remote_tools`, then use `ida_call_remote_tool` and the resource tools.
 7. Call `ida_close_session` with `save=true` to save and close. Download the database with `ida_download_file`.
 
+Opening a database automatically restores its saved `.i64`/`.idb` version. If unpacked files remain from an interrupted session, the database and its `.id0`, `.id1`, `.id2`, `.nam`, and `.til` files are copied to a sibling recovery directory first. Its path is returned as `launch.recovery_backup_path`; unsaved changes remain in that copy. GUI interaction resumes after startup.
+
 Example creation arguments in server mode:
 
 ```json

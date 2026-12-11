@@ -186,6 +186,7 @@ def start_mcp_server() -> None:
 class ReadyHooks(ida_kernwin.UI_Hooks):
     def ready_to_run(self):
         try:
+            ida_kernwin.cvar.batch = 0
             start_mcp_server()
         finally:
             self.unhook()

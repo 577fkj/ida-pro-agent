@@ -151,9 +151,54 @@ class LauncherTests(unittest.TestCase):
             result = launch_ida(self.config, idb_path=self.output, host="127.0.0.1", port=14000, port_span=10)
         self.assertEqual(result["idb_path"], str(self.output))
         self.assertEqual(popen.call_args.args[0][-1], str(self.output))
+        self.assertNotIn("-A", popen.call_args.args[0])
+        self.assertIsNone(result["recovery_backup_path"])
         for stream in ("stdin", "stdout", "stderr"):
             self.assertEqual(popen.call_args.kwargs[stream], subprocess.DEVNULL)
         self.assertEqual(popen.call_args.kwargs["env"]["IDA_PRO_AGENT_PORT"], "14000")
+
+    def test_launch_preserves_unpacked_database_before_autonomous_startup(self) -> None:
+        self.output.parent.mkdir()
+        for extension in (".i64", ".idb"):
+            for headless in (False, True):
+                with self.subTest(extension=extension, headless=headless):
+                    database = self.output.with_name(f"sample-{headless}{extension}")
+                    database.write_bytes(b"saved database")
+                    components = [database.with_suffix(suffix) for suffix in
+                                  (".id0", ".id1", ".id2", ".nam", ".til")]
+                    for path in components:
+                        path.write_bytes(path.suffix.encode())
+                    unrelated = database.parent / "other.id0"
+                    unrelated.write_bytes(b"unrelated")
+
+                    def start(command, **kwargs):
+                        self.assertIn("-A", command)
+                        backups = list(database.parent.glob(f"{database.name}.recovery-*"))
+                        self.assertEqual(len(backups), 1)
+                        backup = backups[0]
+                        for path in (database, *components):
+                            self.assertEqual((backup / path.name).read_bytes(), path.read_bytes())
+                        self.assertFalse((backup / unrelated.name).exists())
+                        return Mock(pid=42)
+
+                    with patch("ida_pro_agent.launcher.subprocess.Popen", side_effect=start):
+                        result = launch_ida(replace(self.config, headless=headless), idb_path=database,
+                                            host="127.0.0.1", port=14000, port_span=0)
+                    self.assertTrue(Path(result["recovery_backup_path"]).is_dir())
+                    self.assertEqual(unrelated.read_bytes(), b"unrelated")
+
+    def test_failed_recovery_backup_prevents_launch_and_preserves_files(self) -> None:
+        self.output.parent.mkdir()
+        self.output.write_bytes(b"saved database")
+        component = self.output.with_suffix(".id0")
+        component.write_bytes(b"unsaved changes")
+        with (patch("ida_pro_agent.launcher.shutil.copy2", side_effect=PermissionError("backup failed")),
+              patch("ida_pro_agent.launcher.subprocess.Popen") as popen):
+            with self.assertRaises(PermissionError):
+                launch_ida(self.config, idb_path=self.output, host="127.0.0.1", port=14000, port_span=0)
+        popen.assert_not_called()
+        self.assertEqual(self.output.read_bytes(), b"saved database")
+        self.assertEqual(component.read_bytes(), b"unsaved changes")
 
     def test_headless_launch_uses_idat(self) -> None:
         self.output.parent.mkdir()

@@ -82,6 +82,8 @@ python -m ida_pro_agent --server --config .\ida-pro-agent.toml
 6. 使用 `ida_list_remote_tools` 查看工具，再通过 `ida_call_remote_tool` 和资源接口执行操作。
 7. 调用 `ida_close_session` 并设置 `save=true`，保存并关闭会话；使用 `ida_download_file` 下载数据库。
 
+打开数据库时自动恢复已保存的 `.i64`/`.idb` 版本。若存在中断会话遗留的文件，会先将数据库及其 `.id0`、`.id1`、`.id2`、`.nam`、`.til` 文件复制到同级恢复目录，并通过 `launch.recovery_backup_path` 返回该目录路径；未保存的修改保留在该副本中。图形界面加载完成后恢复正常交互。
+
 服务端创建参数示例：
 
 ```json
